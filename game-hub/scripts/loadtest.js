@@ -11,11 +11,11 @@ const N = Number(process.env.N) || 500, DURATION = Number(process.env.DURATION) 
 const reports = { matches: 0, batches: 0 };
 const mock = http.createServer((req, res) => { let b = ''; req.on('data', (d) => (b += d)); req.on('end', () => { try { reports.matches += JSON.parse(b).matches.length; reports.batches++; } catch {} res.end('{}'); }); });
 
-const lat = []; let acts = 0, errors = 0, connected = 0, connectFail = 0, games = { xo: 0, ludo: 0, snakes: 0 }, running = true;
+const lat = []; let acts = 0, errors = 0, connected = 0, connectFail = 0, games = { xo: 0, ludo: 0, snakes: 0, carrom: 0 }, running = true;
 const pct = (a, p) => (a.length ? a.slice().sort((x, y) => x - y)[Math.min(a.length - 1, Math.floor(a.length * p))] : 0);
 
 function bot(i) {
-  const game = i % 10 < 3 ? 'xo' : i % 10 < 7 ? 'ludo' : 'snakes';
+  const game = i % 10 < 2 ? 'xo' : i % 10 < 5 ? 'ludo' : i % 10 < 7 ? 'snakes' : 'carrom';
   const uid = 'bot-' + i;
   const s = connect(`http://127.0.0.1:${PORT}`, { transports: ['websocket'], forceNew: true, reconnection: false,
     auth: { token: sign({ sub: uid, name: 'Bot' + i, lvl: 1 + (i % 20), exp: Math.floor(Date.now() / 1000) + 3600 }, SECRET) } });
@@ -29,8 +29,9 @@ function bot(i) {
     const st = m.state; let action;
     if (game === 'xo') { const free = st.board.map((v, k) => (v === null ? k : -1)).filter((k) => k >= 0); action = { type: 'place', cell: free[Math.floor(Math.random() * free.length)] }; }
     else if (game === 'snakes') action = { type: 'roll' };
+    else if (game === 'carrom') action = { type: 'shoot', x: 260 + Math.random() * 480, angle: (Math.random() - 0.5) * 2, power: 0.3 + Math.random() * 0.7 };
     else action = st.phase === 'roll' ? { type: 'roll' } : { type: 'move', token: st.legal[Math.floor(Math.random() * st.legal.length)] };
-    setTimeout(() => { if (!running) return; const t = Date.now(); s.emit('game:act', { action }, (a) => { acts++; lat.push(Date.now() - t); if (!a.ok) errors++; }); }, 30 + Math.random() * 90);
+    setTimeout(() => { if (!running) return; const t = Date.now(); s.emit('game:act', { action }, (a) => { acts++; lat.push(Date.now() - t); if (!a.ok) errors++; }); }, game === 'carrom' ? 2500 + Math.random() * 1500 : 30 + Math.random() * 90); // carrom: a human aims and watches the animation
   });
   s.on('game:over', () => { games[game]++; setTimeout(() => s.emit('room:leave', {}, () => queue()), 200 + Math.random() * 500); });
   return s;

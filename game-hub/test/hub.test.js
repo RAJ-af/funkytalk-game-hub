@@ -89,3 +89,18 @@ test('snapshot survives restart (room restored, player can resume)', async () =>
   const st = await once(a2, 'game:state'); assert.equal(st.code, code); assert.equal(st.state.n, 2);
   a2.close(); await two.close();
 });
+
+test('carrom through sockets: shoot returns frames to both players', async () => {
+  const { app, url } = await boot();
+  const a = client(url, 'a'), b = client(url, 'b'); await Promise.all([ready(a), ready(b)]);
+  const { code } = await emit(a, 'room:create', { game: 'carrom' }); await emit(b, 'room:join', { code });
+  const first = once(b, 'game:state'); await emit(a, 'room:start', {}); const st0 = await first;
+  assert.equal(st0.state.coins.length, 19); assert.equal(st0.state.cfg.size, 1000);
+  const shooter = st0.turnSeat === 0 ? a : b, other = shooter === a ? b : a;
+  const got = once(other, 'game:state');
+  const r = await emit(shooter, 'game:act', { action: { type: 'shoot', x: 500, angle: 0.1, power: 0.7 } });
+  assert.equal(r.ok, true); const st1 = await got;
+  assert.equal(st1.state.shotNo, 1); assert.ok(st1.state.last.frames.length > 3);
+  assert.equal((await emit(shooter, 'game:act', { action: { type: 'shoot', x: 500, angle: 0, power: 0.5 } })).error, st1.turnSeat === st0.turnSeat ? undefined : 'not_your_turn');
+  a.close(); b.close(); await app.close();
+});

@@ -4,4 +4,5 @@ module.exports = {
   xo: require('./xo'),
   snakes: require('./snakes'),
   ludo: require('./ludo'),
+  carrom: require('./carrom'),
 };

@@ -1,6 +1,6 @@
 # FunkyTalk Game Hub (Altare + Socket.IO)
 
-Games: **xo**, **snakes** (Snakes & Ladders), **ludo** (2-4 players). Carrom is next (same game interface, see `src/games/index.js`).
+Games: **xo**, **snakes** (Snakes & Ladders), **ludo** (2-4 players), **carrom** (2 players, server-side physics). New game = one file in `src/games/` (see `src/games/index.js`).
 All game state lives in RAM on Altare. Supabase is touched only (a) once an hour per user for the token and (b) in batches when matches finish.
 
 ## Flow
@@ -20,7 +20,7 @@ Stories and Notes also run on this hub: see `docs/STORIES_NOTES.md` (extra env v
 
 ## Events (client -> server, all with ack `{ok, error?}`)
 `quick:join {game}` `quick:cancel` `room:create {game,max?}` `room:join {code}` `room:leave` `room:start` (host; also rematch) `game:act {action}` `room:emote {e}`
-Actions: xo `{type:'place',cell:0-8}` / snakes `{type:'roll'}` / ludo `{type:'roll'}` then `{type:'move',token:0-3}` (auto-played when only one move exists).
+Actions: carrom `{type:'shoot', x:210-790, angle:-1.4..1.4, power:0-1}` / xo `{type:'place',cell:0-8}` / snakes `{type:'roll'}` / ludo `{type:'roll'}` then `{type:'move',token:0-3}` (auto-played when only one move exists).
 
 ## Events (server -> client)
 `hub:ready {serverNow,games,resumed}` `room:update` `game:state {state,turnSeat,deadline,serverNow}` `game:over {winnerUid,ranking}` `match:found {code}` `room:emote` `room:closed {reason}` `hub:kicked` `hub:shutdown`
@@ -30,7 +30,9 @@ Use `deadline - serverNow` for the turn countdown (do not trust the phone clock)
 Server rolls dice (crypto). Turn timers (xo 15s, snakes 12s, ludo 20s): auto-play; 3 timeouts in a row = forfeit. Disconnect: 60s to come back, state is restored (also after a hub restart). One login per user (new login kicks the old). Blocked users never share a room. Rate limit 15 events/s per socket.
 
 ## Capacity
-`npm run loadtest` (N=500, mixed XO/Ludo/Snakes bots playing non-stop on a shared 1-core box): 0 errors, ack p95 2 ms, about 1,460 actions/s, server CPU max 29%, RAM 128 MB. Real players act roughly once every 3-5 s, so 500 humans is about 100-170 actions/s.
+Carrom: the server simulates each shot (about 3 ms CPU, about 3 KB of frames sent to both players). Match XP uses game name `carrom` (migration applied).
+
+`npm run loadtest` (N=500, mixed XO/Ludo/Snakes/Carrom bots playing non-stop on a shared 1-core box, 75 carrom matches shooting every 2.5-4 s): ack p95 8 ms, about 1,000 actions/s, 2,462 matches reported, server CPU max 40%, RAM 141 MB. Real players act roughly once every 3-5 s, so 500 humans is about 100-170 actions/s.
 
 ## Deploy rule
 A redeploy takes the app offline for a moment. Rooms are restored from `DATA_DIR`, but deploy when few games are running.
