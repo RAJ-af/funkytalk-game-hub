@@ -18,3 +18,9 @@ Add a Games tab to FunkyTalk. Do not touch auth, chat or E2EE code.
 7. Lobby: Quick Match button per game, Create Room (shows 5-letter code + share), Join by code, player list from `room:update`, host sees Start; after `game:over` the host sees "Play again" (= `room:start`).
 8. Players' name/avatar/level come from `room:update.players[]`. Never send or show email.
 9. All strings through the existing localization files; no hard-coded text.
+
+## Important: the hub URL is plain http (Altare gives host:port, no TLS yet)
+- The `url` from `game-token` is `http://sg-sgp02.altare.global:25783`. Pass it to `IO.socket(url, options)` as is (the client upgrades to a WebSocket itself).
+- Android blocks cleartext by default. Add `res/xml/network_security_config.xml` that allows cleartext ONLY for this host (`<domain-config cleartextTrafficPermitted="true"><domain includeSubdomains="false">sg-sgp02.altare.global</domain></domain-config>`, base-config stays cleartext=false) and reference it with `android:networkSecurityConfig` in the manifest.
+- Never take the url from a hard-coded constant: always use the `url` field returned by `game-token`, so we can move to a `wss://` domain later without an app update.
+- Do not send anything private over this connection. It only carries game moves and the public profile card.

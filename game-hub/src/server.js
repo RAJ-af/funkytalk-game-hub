@@ -6,6 +6,8 @@ const games = require('./games');
 const { Hub } = require('./rooms');
 const { Reporter } = require('./reporter');
 const { Store } = require('./store');
+const { Social } = require('./social');
+const { fromEnv } = require('./s3');
 
 function createApp(env = process.env) {
   const SECRET = env.GAME_HUB_SECRET;
@@ -19,22 +21,23 @@ function createApp(env = process.env) {
   const httpServer = http.createServer((req, res) => {
     if (req.url === '/health' || req.url === '/stats') {
       res.writeHead(200, { 'content-type': 'application/json' });
-      return res.end(JSON.stringify({ ok: true, uptime_s: Math.round((Date.now() - started) / 1000), ...hub.stats(), rss_mb: Math.round(process.memoryUsage().rss / 1048576), cpu_pct: cpuPct, reports_pending: reporter.queue.length, reports_sent: reporter.sent }));
+      return res.end(JSON.stringify({ ok: true, uptime_s: Math.round((Date.now() - started) / 1000), ...hub.stats(), ...social.stats(), media: !!social.media, rss_mb: Math.round(process.memoryUsage().rss / 1048576), cpu_pct: cpuPct, reports_pending: reporter.queue.length, reports_sent: reporter.sent }));
     }
     res.writeHead(404); res.end();
   });
   const io = new Server(httpServer, { transports: ['websocket'], serveClient: false, pingInterval: 20000, pingTimeout: 25000, connectTimeout: 10000, maxHttpBufferSize: 2048, perMessageDeflate: false });
   const reporter = new Reporter({ url: env.REPORT_URL, secret: SECRET, log });
   const store = new Store(env.DATA_DIR || path.join(process.cwd(), 'data'));
-  const hub = new Hub({ io, games, reporter, maxRooms: Number(env.MAX_ROOMS) || 400, log });
+  const social = new Social({ io, media: fromEnv(env), log });
+  const hub = new Hub({ io, games, reporter, social, maxRooms: Number(env.MAX_ROOMS) || 400, log });
 
   const saved = store.load();
-  if (saved) { hub.restore(saved.rooms); if (Array.isArray(saved.reports)) reporter.queue.push(...saved.reports); log(`restored ${saved.rooms ? saved.rooms.length : 0} rooms`); }
+  if (saved) { social.restore(saved.social); hub.restore(saved.rooms); if (Array.isArray(saved.reports)) reporter.queue.push(...saved.reports); log(`restored ${saved.rooms ? saved.rooms.length : 0} rooms`); }
   let lastVersion = -1, lastQueue = -1;
   const snapTimer = setInterval(() => {
-    if (hub.version !== lastVersion || reporter.queue.length !== lastQueue) {
-      lastVersion = hub.version; lastQueue = reporter.queue.length;
-      try { store.save({ rooms: hub.toJSON(), reports: reporter.queue }); } catch (e) { log('snapshot_failed ' + e.message); }
+    if (hub.version + social.version !== lastVersion || reporter.queue.length !== lastQueue) {
+      lastVersion = hub.version + social.version; lastQueue = reporter.queue.length;
+      try { store.save({ rooms: hub.toJSON(), reports: reporter.queue, social: social.toJSON() }); } catch (e) { log('snapshot_failed ' + e.message); }
     }
   }, 5000); snapTimer.unref();
 
@@ -46,12 +49,12 @@ function createApp(env = process.env) {
   io.on('connection', (sock) => hub.attach(sock));
 
   async function close() {
-    hub.shutdown();
-    try { store.save({ rooms: hub.toJSON(), reports: reporter.queue }); } catch {}
+    hub.shutdown(); social.shutdown();
+    try { store.save({ rooms: hub.toJSON(), reports: reporter.queue, social: social.toJSON() }); } catch {}
     await reporter.flush();
     clearInterval(snapTimer); io.close(); httpServer.close();
   }
-  return { httpServer, io, hub, reporter, store, close, log };
+  return { httpServer, io, hub, social, reporter, store, close, log };
 }
 module.exports = { createApp };
 

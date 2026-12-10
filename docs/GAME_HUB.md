@@ -16,6 +16,8 @@ All game state lives in RAM on Altare. Supabase is touched only (a) once an hour
 5. Altare -> New app -> Docker image -> that image. Check `https://<altare-url>/health`.
 6. Flip flags: `update app_flags set value='"https://<altare-url>"' where key='games_hub_url'; update app_flags set value='true' where key='games_hub_enabled';`
 
+Stories and Notes also run on this hub: see `docs/STORIES_NOTES.md` (extra env vars `S3_*`, `MEDIA_PUBLIC_BASE`).
+
 ## Events (client -> server, all with ack `{ok, error?}`)
 `quick:join {game}` `quick:cancel` `room:create {game,max?}` `room:join {code}` `room:leave` `room:start` (host; also rematch) `game:act {action}` `room:emote {e}`
 Actions: xo `{type:'place',cell:0-8}` / snakes `{type:'roll'}` / ludo `{type:'roll'}` then `{type:'move',token:0-3}` (auto-played when only one move exists).

@@ -8,8 +8,9 @@ const T = (fn, ms) => { const t = setTimeout(fn, ms); t.unref(); return t; }; //
 const compat = (a, b) => !a.blk.has(b.uid) && !b.blk.has(a.uid);
 
 class Hub {
-  constructor({ io, games, reporter, maxRooms = 400, now = () => Date.now(), log = () => {} }) {
-    Object.assign(this, { io, games, reporter, maxRooms, now, log });
+  constructor({ io, games, reporter, social = null, maxRooms = 400, now = () => Date.now(), log = () => {} }) {
+    Object.assign(this, { io, games, reporter, social, maxRooms, now, log });
+    if (social) social.hub = this;
     this.rooms = new Map(); this.byUid = new Map(); this.socks = new Map();
     this.grace = new Map(); this.queues = new Map(); this.quickTimers = new Map();
     this.version = 0;
@@ -42,8 +43,8 @@ class Hub {
     const on = (ev, fn) => sock.on(ev, (payload, ack) => {
       if (typeof ack !== 'function') ack = () => {};
       if (!this.allow(sock)) return ack({ ok: false, error: 'rate_limited' });
-      try { ack(fn(payload && typeof payload === 'object' ? payload : {})); }
-      catch (e) { this.log('handler_error ' + ev + ' ' + e.stack); ack({ ok: false, error: 'server_error' }); }
+      const fail = (e) => { this.log('handler_error ' + ev + ' ' + (e && e.stack)); ack({ ok: false, error: 'server_error' }); };
+      try { Promise.resolve(fn(payload && typeof payload === 'object' ? payload : {})).then(ack, fail); } catch (e) { fail(e); }
     });
     on('room:create', (p) => this.create(sock, p));
     on('room:join', (p) => this.join(sock, p));
@@ -53,6 +54,7 @@ class Hub {
     on('room:emote', (p) => this.emote(sock, p));
     on('quick:join', (p) => this.quick(sock, p));
     on('quick:cancel', () => this.cancelQuick(sock));
+    if (this.social) this.social.register(sock, on);
     sock.on('disconnect', () => this.onDisconnect(sock));
   }
   allow(sock) {
