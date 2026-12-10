@@ -1,0 +1,15 @@
+{
+  "name": "funkytalk-game-hub",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Socket.IO game hub for FunkyTalk (Ludo, Snakes & Ladders, XO). Runs on Altare, reports results to Supabase.",
+  "main": "src/server.js",
+  "scripts": {
+    "start": "node src/server.js",
+    "test": "node --test test/*.test.js",
+    "loadtest": "node scripts/loadtest.js"
+  },
+  "engines": { "node": ">=20" },
+  "dependencies": { "socket.io": "^4.8.1" },
+  "devDependencies": { "socket.io-client": "^4.8.1" }
+}

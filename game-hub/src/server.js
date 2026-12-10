@@ -1,0 +1,64 @@
+const http = require('http');
+const path = require('path');
+const { Server } = require('socket.io');
+const { verify, toUser } = require('./auth');
+const games = require('./games');
+const { Hub } = require('./rooms');
+const { Reporter } = require('./reporter');
+const { Store } = require('./store');
+
+function createApp(env = process.env) {
+  const SECRET = env.GAME_HUB_SECRET;
+  if (!SECRET || SECRET.length < 24) throw new Error('GAME_HUB_SECRET missing or too short (min 24 chars)');
+  const MAX_CONN = Number(env.MAX_CONN) || 1500;
+  const log = (m) => console.log(new Date().toISOString(), m);
+  const started = Date.now();
+  let lastCpu = process.cpuUsage(), lastAt = Date.now(), cpuPct = 0;
+  setInterval(() => { const c = process.cpuUsage(lastCpu), t = Date.now(); cpuPct = Math.round(((c.user + c.system) / 1000 / (t - lastAt)) * 100); lastCpu = process.cpuUsage(); lastAt = t; }, 5000).unref();
+
+  const httpServer = http.createServer((req, res) => {
+    if (req.url === '/health' || req.url === '/stats') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      return res.end(JSON.stringify({ ok: true, uptime_s: Math.round((Date.now() - started) / 1000), ...hub.stats(), rss_mb: Math.round(process.memoryUsage().rss / 1048576), cpu_pct: cpuPct, reports_pending: reporter.queue.length, reports_sent: reporter.sent }));
+    }
+    res.writeHead(404); res.end();
+  });
+  const io = new Server(httpServer, { transports: ['websocket'], serveClient: false, pingInterval: 20000, pingTimeout: 25000, connectTimeout: 10000, maxHttpBufferSize: 2048, perMessageDeflate: false });
+  const reporter = new Reporter({ url: env.REPORT_URL, secret: SECRET, log });
+  const store = new Store(env.DATA_DIR || path.join(process.cwd(), 'data'));
+  const hub = new Hub({ io, games, reporter, maxRooms: Number(env.MAX_ROOMS) || 400, log });
+
+  const saved = store.load();
+  if (saved) { hub.restore(saved.rooms); if (Array.isArray(saved.reports)) reporter.queue.push(...saved.reports); log(`restored ${saved.rooms ? saved.rooms.length : 0} rooms`); }
+  let lastVersion = -1, lastQueue = -1;
+  const snapTimer = setInterval(() => {
+    if (hub.version !== lastVersion || reporter.queue.length !== lastQueue) {
+      lastVersion = hub.version; lastQueue = reporter.queue.length;
+      try { store.save({ rooms: hub.toJSON(), reports: reporter.queue }); } catch (e) { log('snapshot_failed ' + e.message); }
+    }
+  }, 5000); snapTimer.unref();
+
+  io.use((sock, next) => {
+    if (io.engine.clientsCount > MAX_CONN) return next(new Error('server_full'));
+    try { sock.data.user = toUser(verify(sock.handshake.auth && sock.handshake.auth.token, SECRET)); next(); }
+    catch (e) { next(new Error('unauthorized:' + e.message)); }
+  });
+  io.on('connection', (sock) => hub.attach(sock));
+
+  async function close() {
+    hub.shutdown();
+    try { store.save({ rooms: hub.toJSON(), reports: reporter.queue }); } catch {}
+    await reporter.flush();
+    clearInterval(snapTimer); io.close(); httpServer.close();
+  }
+  return { httpServer, io, hub, reporter, store, close, log };
+}
+module.exports = { createApp };
+
+if (require.main === module) {
+  const app = createApp();
+  const port = Number(process.env.PORT) || 3000;
+  app.httpServer.listen(port, '0.0.0.0', () => app.log(`game-hub listening on :${port}`));
+  const stop = async () => { app.log('shutting down'); await app.close(); setTimeout(() => process.exit(0), 1500); };
+  process.on('SIGTERM', stop); process.on('SIGINT', stop);
+}
