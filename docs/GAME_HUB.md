@@ -36,3 +36,10 @@ Carrom: the server simulates each shot (about 3 ms CPU, about 3 KB of frames sen
 
 ## Deploy rule
 A redeploy takes the app offline for a moment. Rooms are restored from `DATA_DIR`, but deploy when few games are running.
+
+## Games inside voice rooms (Yeetalk style)
+Edge Function `game-room-pass` (verify_jwt) returns a 2-hour signed pass `{sub, room, role}` only if the caller is currently in that voice room. The hub verifies it locally:
+`vroom:watch {pass}` (join the room's banner channel) / `vroom:unwatch {room}`. Then `room:create {game, max, link: roomId}` (host only), `room:join`, `room:spectate {code}` (up to 100 watchers, cannot play, can emote), `room:close` (host).
+Everyone watching gets `vroom:game {link, code, game, status, hostName, players, spectators}` (or `{closed:true}`) for the banner. Not in the voice room = `not_in_voice_room`.
+DB: `room_game_types` rows `hub_ludo`, `hub_carrom`, `hub_snakes`, `hub_xo` (mode 'hub', enabled=false). Enable when the app is ready: `update room_game_types set enabled = true where mode = 'hub';`
+Gemini prompts: `room-games-android.md`, `stories-notes-ui-fix-android.md`.

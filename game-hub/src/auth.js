@@ -12,7 +12,7 @@ function sign(claims, secret) {
   return `${h}.${p}.${s}`;
 }
 
-function verify(token, secret, nowSec = Math.floor(Date.now() / 1000)) {
+function verify(token, secret, nowSec = Math.floor(Date.now() / 1000), aud = AUD) {
   const parts = String(token || '').split('.');
   if (parts.length !== 3) throw new Error('bad_token');
   const [h, p, s] = parts;
@@ -23,7 +23,7 @@ function verify(token, secret, nowSec = Math.floor(Date.now() / 1000)) {
   const got = Buffer.from(s, 'base64url');
   if (got.length !== want.length || !crypto.timingSafeEqual(got, want)) throw new Error('bad_signature');
   try { c = JSON.parse(Buffer.from(p, 'base64url').toString()); } catch { throw new Error('bad_token'); }
-  if (c.aud !== AUD) throw new Error('bad_audience');
+  if (c.aud !== aud) throw new Error('bad_audience');
   if (!c.sub || typeof c.exp !== 'number' || c.exp < nowSec) throw new Error('expired');
   return c;
 }
@@ -38,4 +38,5 @@ function toUser(c) {
     blk: new Set(Array.isArray(c.blk) ? c.blk.map(String) : []),
   };
 }
-module.exports = { sign, verify, toUser, AUD };
+const ROOM_AUD = 'funkytalk-room';
+module.exports = { sign, verify, toUser, AUD, ROOM_AUD };

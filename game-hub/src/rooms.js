@@ -1,5 +1,8 @@
 // Rooms, quick-match, reconnect, turn timers. All game state lives in RAM.
 const crypto = require('crypto');
+const { verify, ROOM_AUD } = require('./auth');
+const VERSION = 3; // 1 = games, 2 = + stories/notes/carrom, 3 = + voice-room link, spectators, hub:hello
+const FEATURES = ['games', 'carrom', 'rooms', 'vroom', 'spectate', 'stories', 'notes'];
 const GRACE_PLAY_MS = 60000, GRACE_LOBBY_MS = 15000, QUICK_WAIT_MS = 8000;
 const EMOTES = new Set(['👏', '😂', '🔥', '😮', '😭', '👍', '❤️', 'GG']);
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -8,20 +11,28 @@ const T = (fn, ms) => { const t = setTimeout(fn, ms); t.unref(); return t; }; //
 const compat = (a, b) => !a.blk.has(b.uid) && !b.blk.has(a.uid);
 
 class Hub {
-  constructor({ io, games, reporter, social = null, maxRooms = 400, now = () => Date.now(), log = () => {} }) {
-    Object.assign(this, { io, games, reporter, social, maxRooms, now, log });
+  constructor({ io, games, reporter, social = null, secret = '', maxRooms = 400, now = () => Date.now(), log = () => {} }) {
+    Object.assign(this, { io, games, reporter, social, secret, maxRooms, now, log });
     if (social) social.hub = this;
     this.rooms = new Map(); this.byUid = new Map(); this.socks = new Map();
     this.grace = new Map(); this.queues = new Map(); this.quickTimers = new Map();
-    this.version = 0;
+    this.version = 0; this.spec = new Map(); this.lastEmote = new Map();
+    this.connTotal = 0; this.authFail = { count: 0, last: null }; this.unsupported = { count: 0, last: null };
     for (const g of Object.keys(games)) this.queues.set(g, []);
     this.sweeper = setInterval(() => this.sweep(), 30000); this.sweeper.unref();
   }
 
   // ---------- helpers ----------
   pub(p) { return { uid: p.uid, name: p.name, avatar: p.avatar, lvl: p.lvl, cc: p.cc, seat: p.seat, online: p.sid !== null, left: !!p.left }; }
-  snap(r) { return { code: r.code, game: r.game, status: r.status, hostUid: r.hostUid, max: r.max, round: r.round, players: r.players.map((p) => this.pub(p)) }; }
-  emitRoom(r) { r.touched = this.now(); this.version++; this.io.to(r.code).emit('room:update', this.snap(r)); }
+  snap(r) { return { code: r.code, game: r.game, status: r.status, hostUid: r.hostUid, max: r.max, round: r.round, link: r.link || null, spectators: r.specs.size, players: r.players.map((p) => this.pub(p)) }; }
+  linkRoom(link) { for (const r of this.rooms.values()) if (r.link === link) return r; return null; }
+  linkInfo(r) {
+    const h = r.players.find((p) => p.uid === r.hostUid);
+    return { link: r.link, code: r.code, game: r.game, status: r.status, hostUid: r.hostUid, hostName: h ? h.name : null, max: r.max, spectators: r.specs.size,
+      players: r.players.filter((p) => !p.left).map((p) => ({ uid: p.uid, name: p.name, avatar: p.avatar, seat: p.seat })) };
+  }
+  emitLink(r) { if (r.link) this.io.to('v:' + r.link).emit('vroom:game', this.linkInfo(r)); }
+  emitRoom(r) { r.touched = this.now(); this.version++; this.io.to(r.code).emit('room:update', this.snap(r)); this.emitLink(r); }
   emitState(r, target) {
     const g = this.games[r.game];
     (target || this.io.to(r.code)).emit('game:state', { code: r.code, state: g.view(r.state), deadline: r.deadline || null, serverNow: this.now(), turnSeat: g.turnSeat(r.state) });
@@ -35,26 +46,40 @@ class Hub {
     const old = this.socks.get(u.uid);
     this.socks.set(u.uid, sock);
     if (old && old !== sock) { old.emit('hub:kicked'); old.disconnect(true); }
-    sock.data.bucket = { t: 30, at: this.now() };
+    sock.data.bucket = { t: 30, at: this.now() }; sock.data.vrooms = new Map();
     const room = this.roomOf(u.uid);
-    sock.emit('hub:ready', { serverNow: this.now(), games: Object.keys(this.games), resumed: room ? room.code : null });
+    this.connTotal++;
+    sock.emit('hub:ready', { serverNow: this.now(), games: Object.keys(this.games), resumed: room ? room.code : null, version: VERSION, features: FEATURES });
     if (room) this.rebind(room, sock);
 
-    const on = (ev, fn) => sock.on(ev, (payload, ack) => {
+    const known = new Set();
+    const on = (ev, fn) => known.add(ev) && sock.on(ev, (payload, ack) => {
       if (typeof ack !== 'function') ack = () => {};
       if (!this.allow(sock)) return ack({ ok: false, error: 'rate_limited' });
       const fail = (e) => { this.log('handler_error ' + ev + ' ' + (e && e.stack)); ack({ ok: false, error: 'server_error' }); };
       try { Promise.resolve(fn(payload && typeof payload === 'object' ? payload : {})).then(ack, fail); } catch (e) { fail(e); }
     });
+    on('hub:hello', () => ({ ok: true, version: VERSION, features: FEATURES, games: Object.keys(this.games), serverNow: this.now(), resumed: (this.roomOf(u.uid) || {}).code || null }));
     on('room:create', (p) => this.create(sock, p));
     on('room:join', (p) => this.join(sock, p));
     on('room:leave', () => this.leave(sock));
     on('room:start', () => this.start(sock));
     on('game:act', (p) => this.act(sock, p));
     on('room:emote', (p) => this.emote(sock, p));
+    on('vroom:watch', (p) => this.watch(sock, p));
+    on('vroom:unwatch', (p) => this.unwatch(sock, p));
+    on('room:spectate', (p) => this.spectate(sock, p));
+    on('room:unspectate', () => this.unspectate(sock));
+    on('room:close', () => this.close(sock));
     on('quick:join', (p) => this.quick(sock, p));
     on('quick:cancel', () => this.cancelQuick(sock));
     if (this.social) this.social.register(sock, on);
+    sock.onAny((ev, ...args) => { // never leave a client waiting for an ack on an event this hub version does not know
+      if (known.has(ev)) return;
+      this.unsupported.count++; this.unsupported.last = String(ev).slice(0, 40);
+      const ack = args[args.length - 1];
+      if (typeof ack === 'function') ack({ ok: false, error: 'unsupported' });
+    });
     sock.on('disconnect', () => this.onDisconnect(sock));
   }
   allow(sock) {
@@ -67,6 +92,8 @@ class Hub {
     if (this.socks.get(u.uid) !== sock) return; // replaced by a newer login
     this.socks.delete(u.uid);
     this.dropFromQueues(u.uid);
+    const sc = this.spec.get(u.uid);
+    if (sc) { const sr = this.rooms.get(sc); this.spec.delete(u.uid); if (sr) { sr.specs.delete(u.uid); this.emitRoom(sr); } }
     const r = this.roomOf(u.uid);
     if (!r) return;
     const p = r.players.find((x) => x.uid === u.uid);
@@ -89,20 +116,29 @@ class Hub {
     r.players.push({ uid: u.uid, name: u.name, avatar: u.avatar, lvl: u.lvl, cc: u.cc, seat: r.players.length, sid: sock.id, timeouts: 0, left: false, blk: u.blk });
     this.byUid.set(u.uid, r.code); sock.join(r.code);
   }
-  newRoom(game, hostUid, max, quick) {
+  newRoom(game, hostUid, max, quick, link = null) {
     let code; do { code = genCode(); } while (this.rooms.has(code));
-    const r = { code, game, hostUid, max, status: 'lobby', round: 0, players: [], state: null, deadline: null, timer: null, quick: !!quick, createdAt: this.now(), touched: this.now(), matchId: null, startedAt: null };
+    const r = { code, game, hostUid, max, link, specs: new Set(), status: 'lobby', round: 0, players: [], state: null, deadline: null, timer: null, quick: !!quick, createdAt: this.now(), touched: this.now(), matchId: null, startedAt: null };
     this.rooms.set(code, r); return r;
   }
-  create(sock, { game, max }) {
+  create(sock, { game, max, link }) {
     const g = this.games[game];
     if (!g) return { ok: false, error: 'bad_game' };
     const u = sock.data.user;
+    let lk = null;
+    if (link !== undefined && link !== null) {
+      lk = String(link);
+      const role = sock.data.vrooms.get(lk);
+      if (!role) return { ok: false, error: 'not_in_voice_room' };
+      if (role !== 'host') return { ok: false, error: 'not_allowed' }; // same rule as start_room_game: only the voice room host opens a game
+      const ex = this.linkRoom(lk);
+      if (ex) return { ok: false, error: 'game_already_open', code: ex.code };
+    }
     if (this.byUid.has(u.uid)) return { ok: false, error: 'already_in_room' };
     if (this.rooms.size >= this.maxRooms) return { ok: false, error: 'busy' };
     this.dropFromQueues(u.uid);
     const m = Number.isInteger(max) ? Math.min(g.max, Math.max(g.min, max)) : g.max;
-    const r = this.newRoom(game, u.uid, m, false);
+    const r = this.newRoom(game, u.uid, m, false, lk);
     this.addPlayer(r, sock); this.emitRoom(r);
     return { ok: true, code: r.code };
   }
@@ -110,11 +146,12 @@ class Hub {
     const r = this.rooms.get(String(code || '').trim().toUpperCase());
     const u = sock.data.user;
     if (!r) return { ok: false, error: 'room_not_found' };
+    if (r.link && !sock.data.vrooms.has(r.link)) return { ok: false, error: 'not_in_voice_room' };
     if (this.byUid.has(u.uid)) return { ok: false, error: 'already_in_room' };
     if (r.status !== 'lobby') return { ok: false, error: 'already_started' };
     if (r.players.length >= r.max) return { ok: false, error: 'room_full' };
     if (r.players.some((p) => !compat(u, p))) return { ok: false, error: 'blocked' };
-    this.dropFromQueues(u.uid);
+    this.dropFromQueues(u.uid); this.unspectate(sock);
     this.addPlayer(r, sock); this.emitRoom(r);
     return { ok: true, code: r.code };
   }
@@ -147,6 +184,8 @@ class Hub {
   deleteRoom(code) {
     const r = this.rooms.get(code); if (!r) return;
     clearTimeout(r.timer);
+    for (const uid of r.specs) this.spec.delete(uid);
+    if (r.link) this.io.to('v:' + r.link).emit('vroom:game', { link: r.link, closed: true });
     for (const p of r.players) { if (this.byUid.get(p.uid) === code) this.byUid.delete(p.uid); clearTimeout(this.grace.get(p.uid)); this.grace.delete(p.uid); }
     this.io.in(code).socketsLeave(code);
     this.rooms.delete(code); this.version++;
@@ -219,11 +258,62 @@ class Hub {
     }
   }
   emote(sock, { e }) {
-    const u = sock.data.user, r = this.roomOf(u.uid);
+    const u = sock.data.user, r = this.roomOf(u.uid) || this.rooms.get(this.spec.get(u.uid));
     if (!r || !EMOTES.has(e)) return { ok: false, error: 'bad_emote' };
-    const p = r.players.find((x) => x.uid === u.uid), t = this.now();
-    if (p.lastEmote && t - p.lastEmote < 1000) return { ok: false, error: 'rate_limited' };
-    p.lastEmote = t; this.io.to(r.code).emit('room:emote', { uid: u.uid, e }); return { ok: true };
+    const t = this.now();
+    if (t - (this.lastEmote.get(u.uid) || 0) < 1000) return { ok: false, error: 'rate_limited' };
+    this.lastEmote.set(u.uid, t); this.io.to(r.code).emit('room:emote', { uid: u.uid, e }); return { ok: true };
+  }
+
+  // ---------- voice-room link: banner, watching, spectators ----------
+  watch(sock, { pass }) {
+    let c;
+    try { c = verify(pass, this.secret, undefined, ROOM_AUD); } catch { return { ok: false, error: 'bad_pass' }; }
+    const room = String(c.room || '');
+    if (!room || c.sub !== sock.data.user.uid) return { ok: false, error: 'bad_pass' };
+    if (!sock.data.vrooms.has(room) && sock.data.vrooms.size >= 3) return { ok: false, error: 'too_many' };
+    sock.data.vrooms.set(room, c.role || 'listener'); sock.join('v:' + room);
+    const r = this.linkRoom(room);
+    return { ok: true, game: r ? this.linkInfo(r) : null };
+  }
+  unwatch(sock, { room }) {
+    const link = String(room || ''), uid = sock.data.user.uid;
+    sock.leave('v:' + link); sock.data.vrooms.delete(link);
+    const r = this.linkRoom(link);
+    if (r) {
+      if (this.spec.get(uid) === r.code) this.unspectate(sock);
+      if (r.players.some((p) => p.uid === uid) && r.status !== 'playing') this.removePlayer(r, uid, 'left');
+    }
+    return { ok: true };
+  }
+  spectate(sock, { code }) {
+    const r = this.rooms.get(String(code || '').trim().toUpperCase()), u = sock.data.user;
+    if (!r) return { ok: false, error: 'room_not_found' };
+    if (r.link && !sock.data.vrooms.has(r.link)) return { ok: false, error: 'not_in_voice_room' };
+    if (this.byUid.get(u.uid) === r.code) return { ok: false, error: 'is_player' };
+    if (r.specs.size >= 100 && !r.specs.has(u.uid)) return { ok: false, error: 'full' };
+    if (this.spec.get(u.uid) !== r.code) this.unspectate(sock);
+    r.specs.add(u.uid); this.spec.set(u.uid, r.code); sock.join(r.code);
+    sock.emit('room:update', this.snap(r));
+    if (r.state) this.emitState(r, sock);
+    this.emitRoom(r);
+    return { ok: true, code: r.code };
+  }
+  unspectate(sock) {
+    const uid = sock.data.user.uid, code = this.spec.get(uid);
+    if (!code) return { ok: true };
+    this.spec.delete(uid); sock.leave(code);
+    const r = this.rooms.get(code);
+    if (r) { r.specs.delete(uid); this.emitRoom(r); }
+    return { ok: true };
+  }
+  close(sock) {
+    const uid = sock.data.user.uid, r = this.roomOf(uid);
+    if (!r) return { ok: false, error: 'no_room' };
+    if (r.hostUid !== uid) return { ok: false, error: 'not_host' };
+    this.io.to(r.code).emit('room:closed', { code: r.code, reason: 'host_closed' });
+    this.deleteRoom(r.code);
+    return { ok: true };
   }
 
   // ---------- quick match ----------
@@ -270,14 +360,14 @@ class Hub {
       if ((!online && r.status !== 'playing' && idle > 60000) || (r.status === 'ended' && idle > 600000) || (r.status === 'lobby' && idle > 1800000)) this.deleteRoom(r.code);
     }
   }
-  stats() { return { rooms: this.rooms.size, playing: [...this.rooms.values()].filter((r) => r.status === 'playing').length, online: this.socks.size, queued: [...this.queues.values()].reduce((a, q) => a + q.length, 0) }; }
+  stats() { return { version: VERSION, features: FEATURES, connections_total: this.connTotal, auth_fail: this.authFail, unsupported_events: this.unsupported, spectators: this.spec.size, rooms: this.rooms.size, playing: [...this.rooms.values()].filter((r) => r.status === 'playing').length, online: this.socks.size, queued: [...this.queues.values()].reduce((a, q) => a + q.length, 0) }; }
   toJSON() {
-    return [...this.rooms.values()].map((r) => ({ code: r.code, game: r.game, hostUid: r.hostUid, max: r.max, status: r.status, round: r.round, matchId: r.matchId, startedAt: r.startedAt, quick: r.quick, state: r.state,
+    return [...this.rooms.values()].map((r) => ({ code: r.code, game: r.game, hostUid: r.hostUid, max: r.max, status: r.status, round: r.round, matchId: r.matchId, startedAt: r.startedAt, quick: r.quick, link: r.link || null, state: r.state,
       players: r.players.map((p) => ({ ...p, sid: null, blk: [...(p.blk || [])] })) }));
   }
   restore(list) {
     for (const d of list || []) {
-      const r = { ...d, timer: null, deadline: null, createdAt: this.now(), touched: this.now(),
+      const r = { ...d, specs: new Set(), timer: null, deadline: null, createdAt: this.now(), touched: this.now(),
         players: d.players.map((p) => ({ ...p, sid: null, blk: new Set(p.blk || []) })) };
       this.rooms.set(r.code, r);
       for (const p of r.players) if (!p.left) {
@@ -289,4 +379,4 @@ class Hub {
   }
   shutdown() { this.io.emit('hub:shutdown', { retryInSec: 30 }); clearInterval(this.sweeper); }
 }
-module.exports = { Hub, EMOTES };
+module.exports = { Hub, EMOTES, VERSION, FEATURES };

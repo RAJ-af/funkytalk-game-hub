@@ -104,3 +104,16 @@ test('carrom through sockets: shoot returns frames to both players', async () =>
   assert.equal((await emit(shooter, 'game:act', { action: { type: 'shoot', x: 500, angle: 0, power: 0.5 } })).error, st1.turnSeat === st0.turnSeat ? undefined : 'not_your_turn');
   a.close(); b.close(); await app.close();
 });
+
+test('hub:hello reports version + features; unknown events get an "unsupported" ack instead of hanging; /stats shows auth failures', async () => {
+  const { app, url } = await boot();
+  const a = client(url, 'a'); await ready(a);
+  const hi = await emit(a, 'hub:hello', { client: 'android' });
+  assert.equal(hi.ok, true); assert.ok(hi.version >= 3); assert.ok(hi.features.includes('vroom') && hi.features.includes('stories'));
+  assert.equal((await emit(a, 'totally:new:event', {})).error, 'unsupported');
+  const bad = connect(url, { transports: ['websocket'], forceNew: true, auth: { token: 'junk' } });
+  await new Promise((r) => bad.once('connect_error', r));
+  const st = app.hub.stats();
+  assert.equal(st.unsupported_events.last, 'totally:new:event'); assert.equal(st.auth_fail.count, 1); assert.ok(st.connections_total >= 1);
+  bad.close(); a.close(); await app.close();
+});

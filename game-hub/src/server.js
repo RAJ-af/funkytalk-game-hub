@@ -29,7 +29,7 @@ function createApp(env = process.env) {
   const reporter = new Reporter({ url: env.REPORT_URL, secret: SECRET, log });
   const store = new Store(env.DATA_DIR || path.join(process.cwd(), 'data'));
   const social = new Social({ io, media: fromEnv(env), log });
-  const hub = new Hub({ io, games, reporter, social, maxRooms: Number(env.MAX_ROOMS) || 400, log });
+  const hub = new Hub({ io, games, reporter, social, secret: SECRET, maxRooms: Number(env.MAX_ROOMS) || 400, log });
 
   const saved = store.load();
   if (saved) { social.restore(saved.social); hub.restore(saved.rooms); if (Array.isArray(saved.reports)) reporter.queue.push(...saved.reports); log(`restored ${saved.rooms ? saved.rooms.length : 0} rooms`); }
@@ -44,7 +44,7 @@ function createApp(env = process.env) {
   io.use((sock, next) => {
     if (io.engine.clientsCount > MAX_CONN) return next(new Error('server_full'));
     try { sock.data.user = toUser(verify(sock.handshake.auth && sock.handshake.auth.token, SECRET)); next(); }
-    catch (e) { next(new Error('unauthorized:' + e.message)); }
+    catch (e) { hub.authFail.count++; hub.authFail.last = e.message; if (hub.authFail.count <= 20) log('auth_fail reason=' + e.message); next(new Error('unauthorized:' + e.message)); }
   });
   io.on('connection', (sock) => hub.attach(sock));
 
