@@ -8,6 +8,7 @@ const { Reporter } = require('./reporter');
 const { Store } = require('./store');
 const { Social } = require('./social');
 const { fromEnv } = require('./s3');
+const { mediaSelfTest } = require('./selftest');
 
 function createApp(env = process.env) {
   const SECRET = env.GAME_HUB_SECRET;
@@ -18,8 +19,16 @@ function createApp(env = process.env) {
   let lastCpu = process.cpuUsage(), lastAt = Date.now(), cpuPct = 0;
   setInterval(() => { const c = process.cpuUsage(lastCpu), t = Date.now(); cpuPct = Math.round(((c.user + c.system) / 1000 / (t - lastAt)) * 100); lastCpu = process.cpuUsage(); lastAt = t; }, 5000).unref();
 
-  const httpServer = http.createServer((req, res) => {
-    if (req.url === '/health' || req.url === '/stats') {
+  let lastSelfTest = 0;
+  const httpServer = http.createServer(async (req, res) => {
+    const route = String(req.url || '').split('?')[0];
+    if (route === '/selftest/media') {
+      res.writeHead(200, { 'content-type': 'application/json' });
+      if (Date.now() - lastSelfTest < 15000) return res.end(JSON.stringify({ ok: false, error: 'wait 15 seconds between self-tests' }));
+      lastSelfTest = Date.now();
+      return res.end(JSON.stringify(await mediaSelfTest(social.media), null, 2));
+    }
+    if (route === '/' || route === '/health' || route === '/stats') {
       res.writeHead(200, { 'content-type': 'application/json' });
       return res.end(JSON.stringify({ ok: true, uptime_s: Math.round((Date.now() - started) / 1000), ...hub.stats(), ...social.stats(), media: !!social.media, rss_mb: Math.round(process.memoryUsage().rss / 1048576), cpu_pct: cpuPct, reports_pending: reporter.queue.length, reports_sent: reporter.sent }));
     }

@@ -14,7 +14,7 @@ const clean = (s, max) => Array.from(String(s ?? '').replace(/[\u0000-\u001f\u00
 class Social {
   constructor({ io, media = null, now = () => Date.now(), log = () => {} }) {
     Object.assign(this, { io, media, now, log });
-    this.hub = null; this.version = 0;
+    this.hub = null; this.version = 0; this.putReports = [];
     this.stories = new Map(); this.notes = new Map(); this.pending = new Map(); this.daily = new Map();
     this.sweeper = setInterval(() => this.sweep(), 60000); this.sweeper.unref();
   }
@@ -42,6 +42,7 @@ class Social {
     const u = sock.data.user;
     on('story:upload_url', (p) => this.uploadUrl(u, p));
     on('story:post', (p) => this.post(u, p));
+    on('story:put_report', (p) => this.putReport(u, p));
     on('story:delete', (p) => this.remove(u, p));
     on('story:view', (p) => this.view(u, p));
     on('story:viewers', (p) => this.viewers(u, p));
@@ -66,6 +67,13 @@ class Social {
     const id = crypto.randomBytes(12).toString('hex'), key = `stories/${u.uid}/${id}.${m[1]}`;
     this.pending.set(id, { uid: u.uid, key, type: m[0], mime: mm, size: bytes, exp: this.now() + 15 * 60000 });
     return { ok: true, id, type: m[0], mime: mm, putUrl: this.media.putUrl(key, mm), headers: { 'Content-Type': mm }, publicUrl: this.media.publicUrl(key), expiresIn: 300 };
+  }
+  // The phone uploads straight to the bucket, so the hub cannot see a failed PUT. The app reports it here (shown in /stats).
+  putReport(u, p) {
+    const clip = (v, n) => String(v ?? '').replace(/X-Amz-[A-Za-z-]+=[^&\s"<]*/g, 'X-Amz-...').slice(0, n);
+    this.putReports.push({ at: new Date(this.now()).toISOString(), uid: u.uid.slice(0, 6), id: clip(p.id, 40), status: Number(p.status) || 0, mime: clip(p.mime, 30), size: Number(p.size) || 0, error: clip(p.error, 80), body: clip(p.body, 300) });
+    if (this.putReports.length > 10) this.putReports.shift();
+    return { ok: true };
   }
   async post(u, p) {
     if (p.type === 'text') {
@@ -158,7 +166,7 @@ class Social {
     for (const [uid, n] of this.notes) if (n.exp <= t) { this.notes.delete(uid); this.version++; }
     for (const [id, p] of this.pending) if (p.exp <= t) { if (this.media) this.media.del(p.key); this.pending.delete(id); }
   }
-  stats() { let s = 0; for (const l of this.stories.values()) s += l.length; return { stories: s, notes: this.notes.size }; }
+  stats() { let s = 0; for (const l of this.stories.values()) s += l.length; return { stories: s, notes: this.notes.size, put_reports: this.putReports }; }
   toJSON() {
     return { stories: [...this.stories.values()].flat().map((s) => ({ ...s, views: [...s.views], reacts: [...s.reacts] })), notes: [...this.notes.values()] };
   }

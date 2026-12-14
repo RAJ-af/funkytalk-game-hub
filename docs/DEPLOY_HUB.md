@@ -10,3 +10,8 @@ Your diagnostic report shows `hello_version 3`: the OLD hub is still running. Ev
 4. Phone browser: `http://sg-sgp02.altare.global:25783/stats` must show `"version": 4` and `"bots"` inside `features`.
 5. In the app: Hub status -> Reconnect -> `hello_version` must say v4.
 Then try again. If something is still rejected, open `/stats` and read `recent_rejects`: it lists the last calls the hub refused, with the exact event, error and the SHAPE of what the app sent (field names, mime, type). Send me that.
+
+## New in 4.2: two links that explain everything (no server logs needed)
+- `http://sg-sgp02.altare.global:25783/selftest/media`  -> writes, reads and deletes a tiny test file in your bucket and tells you in plain words what is wrong (wrong keys, token without write permission, bucket not public, wrong endpoint). Open it once after every change of S3_* settings.
+- `http://sg-sgp02.altare.global:25783/`  -> same as /stats. New fields: `put_reports` (what the phone reports when its direct upload to the bucket fails) and `recent_rejects`.
+Why the hub log is silent: the phone uploads photos straight to Cloudflare. The hub only signs the URL, so it never sees that upload. That is exactly what `put_reports` is for.

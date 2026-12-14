@@ -106,3 +106,29 @@ test('note:set tolerates field names; rejected calls are visible in hub stats (s
   assert.ok(!JSON.stringify(r).includes('secret text'));
   a.close(); await app.close();
 });
+
+test('/selftest/media explains bucket problems; story:put_report shows phone upload failures in /stats', async () => {
+  const http = require('http');
+  const files = new Map(); let mode = 'ok';
+  const bucket = http.createServer((req, res) => {
+    const key = req.url.split('?')[0].replace(/^\/(put|pub)\//, '');
+    if (mode === 'denied' && req.method === 'PUT') { res.writeHead(403); return res.end('<Error><Code>AccessDenied</Code></Error>'); }
+    if (req.method === 'PUT') { let b = ''; req.on('data', (d) => (b += d)); req.on('end', () => { files.set(key, b); res.end(); }); return; }
+    if (req.method === 'GET') { if (!files.has(key)) { res.writeHead(404); return res.end(); } return res.end(files.get(key)); }
+    res.end();
+  });
+  await new Promise((r) => bucket.listen(0, r)); const bp = bucket.address().port;
+  const { app, url } = await boot();
+  app.social.media = { host: 'acct12345678.r2.cloudflarestorage.com', bucket: 'b', region: 'auto', publicBase: `http://127.0.0.1:${bp}/pub`,
+    putUrl: (k) => `http://127.0.0.1:${bp}/put/${k}`, publicUrl: (k) => `http://127.0.0.1:${bp}/pub/${k}`,
+    head: async (k) => (files.has(k) ? { size: files.get(k).length, type: 'text/plain' } : null), del: async (k) => { files.delete(k); } };
+  let r = await (await fetch(`${url}/selftest/media`)).json();
+  assert.equal(r.ok, true, JSON.stringify(r)); assert.deepEqual(r.steps.map((s) => s.name), ['config', 'put_presigned', 'head_signed', 'get_public', 'delete']);
+  app.social.media.host = 'x'; // not needed, only to show config is masked/simple
+  r = await (await fetch(`${url}/selftest/media`)).json(); assert.match(r.error, /wait/); // rate limited
+  const a = client(url, 'a'); await ready(a);
+  await emit(a, 'story:put_report', { id: 'abc', status: 403, mime: 'image/jpeg', size: 1234, body: '<Error><Code>SignatureDoesNotMatch</Code></Error> https://x?X-Amz-Signature=deadbeef&a=1' });
+  const st = await (await fetch(`${url}/`)).json();
+  assert.equal(st.put_reports[0].status, 403); assert.match(st.put_reports[0].body, /SignatureDoesNotMatch/); assert.ok(!JSON.stringify(st).includes('deadbeef'));
+  a.close(); bucket.close(); await app.close();
+});
