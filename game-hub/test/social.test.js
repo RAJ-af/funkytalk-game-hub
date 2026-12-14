@@ -51,6 +51,10 @@ test('text story + image story flow, views, reactions, delete, expiry removes me
   await Promise.all([ready(a), ready(b), ready(c)]);
   assert.equal((await emit(a, 'story:post', { type: 'text', text: 'hello', bg: 3 })).ok, true);
   assert.equal((await emit(a, 'story:upload_url', { type: 'image', mime: 'video/mp4', size: 10 })).error, 'bad_type');
+  assert.equal((await emit(a, 'story:upload_url', { type: 'image', mime: 'image/heic', size: 10 })).error, 'unsupported_format');
+  const alias = await emit(a, 'story:upload_url', { type: 'photo', mime: 'image/jpg', size: 1000 }); // friendly names are accepted
+  assert.ok(alias.ok); assert.equal(alias.mime, 'image/jpeg'); assert.equal(alias.headers['Content-Type'], 'image/jpeg');
+  assert.ok((await emit(a, 'story:upload_url', { mime: 'video/mp4', size: 5000 })).ok); // type omitted: the mime decides
   assert.equal((await emit(a, 'story:upload_url', { type: 'image', mime: 'image/jpeg', size: 99 * 1048576 })).error, 'too_large');
   assert.equal((await emit(a, 'story:post', { id: 'nope' })).error, 'no_upload');
   const up = await emit(a, 'story:upload_url', { type: 'image', mime: 'image/jpeg', size: 5000 });
@@ -89,4 +93,16 @@ test('feed:subscribe pushes live updates; story/notes survive a restart', async 
   const f = await emit(b2, 'feed:get', { uids: ['a'] });
   assert.equal(f.notes[0].text, 'live!'); assert.equal(f.authors[0].items[0].text, 'persist me');
   b2.close(); await two.close();
+});
+
+test('note:set tolerates field names; rejected calls are visible in hub stats (shape only, never free text)', async () => {
+  const { app, url } = await boot();
+  const a = client(url, 'a'); await ready(a);
+  assert.ok((await emit(a, 'note:set', { note: 'hello via note' })).ok);
+  assert.equal((await emit(a, 'note:set', { wrong: 'secret text' })).error, 'bad_text');
+  assert.equal((await emit(a, 'story:upload_url', { type: 'photo', mime: 'image/heic', size: 10 })).error, 'unsupported_format');
+  const r = app.hub.stats().recent_rejects;
+  assert.equal(r.length, 2); assert.equal(r[0].payload.wrong, 'string(11)'); assert.equal(r[1].payload.mime, 'image/heic');
+  assert.ok(!JSON.stringify(r).includes('secret text'));
+  a.close(); await app.close();
 });

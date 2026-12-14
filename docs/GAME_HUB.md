@@ -43,3 +43,7 @@ Edge Function `game-room-pass` (verify_jwt) returns a 2-hour signed pass `{sub, 
 Everyone watching gets `vroom:game {link, code, game, status, hostName, players, spectators}` (or `{closed:true}`) for the banner. Not in the voice room = `not_in_voice_room`.
 DB: `room_game_types` rows `hub_ludo`, `hub_carrom`, `hub_snakes`, `hub_xo` (mode 'hub', enabled=false). Enable when the app is ready: `update room_game_types set enabled = true where mode = 'hub';`
 Gemini prompts: `room-games-android.md`, `stories-notes-ui-fix-android.md`.
+
+## Practice bots (hub version 4)
+Host in a lobby sends `room:add_bot` (and `room:remove_bot`). The bot plays with the same legal actions as a human (XO blocks and wins, Ludo prefers captures and finishing, Carrom aims at its own coins, Snakes just rolls). Games with a bot never report a match, so no XP. Lets one person test or play alone.
+Story upload: `story:upload_url` accepts type `image|video|photo` (or none), fixes `image/jpg`, and returns `unsupported_format` / `bad_type` with `got` and `allowed` so the client can log exactly what was wrong.

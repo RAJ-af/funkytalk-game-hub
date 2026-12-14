@@ -3,7 +3,9 @@
 // with a URL signed here; only the link is kept. Nothing here ever calls Supabase.
 const crypto = require('crypto');
 const DAY = 24 * 3600 * 1000;
-const MIMES = { 'image/jpeg': ['image', 'jpg'], 'image/png': ['image', 'png'], 'image/webp': ['image', 'webp'], 'video/mp4': ['video', 'mp4'] };
+const MIMES = { 'image/jpeg': ['image', 'jpg'], 'image/png': ['image', 'png'], 'image/webp': ['image', 'webp'], 'video/mp4': ['video', 'mp4'], 'video/webm': ['video', 'webm'], 'video/3gpp': ['video', '3gp'] };
+const MIME_ALIAS = { 'image/jpg': 'image/jpeg', 'image/pjpeg': 'image/jpeg', 'video/x-m4v': 'video/mp4', 'video/mpeg4': 'video/mp4' };
+const TYPE_ALIAS = { image: 'image', photo: 'image', picture: 'image', img: 'image', video: 'video', movie: 'video' };
 const LIMIT = { image: 6 * 1048576, video: 30 * 1048576 };
 const REACTS = new Set(['❤️', '😂', '🔥', '😮', '😭', '👏']);
 const MAX_ACTIVE = 10, MAX_PER_DAY = 30, MAX_VIEWS = 500;
@@ -52,14 +54,18 @@ class Social {
 
   uploadUrl(u, { type, mime, size }) {
     if (!this.media) return { ok: false, error: 'media_not_configured' };
-    const m = MIMES[mime];
-    if (!m || m[0] !== type) return { ok: false, error: 'bad_type' };
-    if (!Number.isInteger(size) || size <= 0 || size > LIMIT[type]) return { ok: false, error: 'too_large' };
+    let mm = String(mime || '').toLowerCase().split(';')[0].trim(); mm = MIME_ALIAS[mm] || mm;
+    const m = MIMES[mm], allowed = Object.keys(MIMES);
+    if (!m) return { ok: false, error: 'unsupported_format', got: { type, mime }, allowed };
+    const t = TYPE_ALIAS[String(type || '').toLowerCase()] || m[0]; // a missing or friendly type name is fine, the mime decides
+    if (t !== m[0]) return { ok: false, error: 'bad_type', got: { type, mime }, allowed };
+    const bytes = Number(size);
+    if (!Number.isInteger(bytes) || bytes <= 0 || bytes > LIMIT[m[0]]) return { ok: false, error: 'too_large', max: LIMIT[m[0]] };
     if (this.active(u.uid).length >= MAX_ACTIVE) return { ok: false, error: 'too_many' };
     if (!this.rate(u.uid)) return { ok: false, error: 'daily_limit' };
     const id = crypto.randomBytes(12).toString('hex'), key = `stories/${u.uid}/${id}.${m[1]}`;
-    this.pending.set(id, { uid: u.uid, key, type, mime, size, exp: this.now() + 15 * 60000 });
-    return { ok: true, id, putUrl: this.media.putUrl(key, mime), headers: { 'Content-Type': mime }, publicUrl: this.media.publicUrl(key), expiresIn: 300 };
+    this.pending.set(id, { uid: u.uid, key, type: m[0], mime: mm, size: bytes, exp: this.now() + 15 * 60000 });
+    return { ok: true, id, type: m[0], mime: mm, putUrl: this.media.putUrl(key, mm), headers: { 'Content-Type': mm }, publicUrl: this.media.publicUrl(key), expiresIn: 300 };
   }
   async post(u, p) {
     if (p.type === 'text') {
@@ -111,8 +117,8 @@ class Social {
     if (a) a.emit('story:reacted', { id: s.id, uid: u.uid, name: u.name, avatar: u.avatar, e });
     return { ok: true };
   }
-  setNote(u, { text, emoji }) {
-    const t = clean(text, 60);
+  setNote(u, p) {
+    const emoji = p.emoji, t = clean(p.text ?? p.note ?? p.message ?? p.content ?? p.body, 60); // tolerate a few field names
     if (!t) return { ok: false, error: 'bad_text' };
     const n = { uid: u.uid, name: u.name, avatar: u.avatar, text: t, emoji: REACTS.has(emoji) ? emoji : null, ts: this.now(), exp: this.now() + DAY };
     this.notes.set(u.uid, n); this.touch(u.uid, 'note');
