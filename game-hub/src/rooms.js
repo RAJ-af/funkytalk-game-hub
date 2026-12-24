@@ -2,8 +2,13 @@
 const crypto = require('crypto');
 const { verify, ROOM_AUD } = require('./auth');
 const { decide } = require('./bots');
+const { normalizeAction, describeAction, HINTS } = require('./actions');
+const { makeLogger } = require('./logger');
+const BUILD = '4.4'; // 4.3 = tolerant game:act, readable console logs, deeper /stats rejects
+const SLOW_MS = 250;
+const short = (s) => String(s).slice(0, 8);
 const VERSION = 4; // 1 = games, 2 = + stories/notes/carrom, 3 = + voice-room link, spectators, hub:hello, 4 = + practice bots
-const FEATURES = ['games', 'carrom', 'rooms', 'vroom', 'spectate', 'stories', 'notes', 'bots'];
+const FEATURES = ['games', 'carrom', 'rooms', 'vroom', 'spectate', 'stories', 'notes', 'bots', 'songs'];
 const GRACE_PLAY_MS = 60000, GRACE_LOBBY_MS = 15000, QUICK_WAIT_MS = 8000;
 const EMOTES = new Set(['👏', '😂', '🔥', '😮', '😭', '👍', '❤️', 'GG']);
 const CODE_CHARS = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -12,8 +17,9 @@ const T = (fn, ms) => { const t = setTimeout(fn, ms); t.unref(); return t; }; //
 const compat = (a, b) => !a.blk.has(b.uid) && !b.blk.has(a.uid);
 
 class Hub {
-  constructor({ io, games, reporter, social = null, secret = '', maxRooms = 400, now = () => Date.now(), log = () => {} }) {
-    Object.assign(this, { io, games, reporter, social, secret, maxRooms, now, log });
+  constructor({ io, games, reporter, social = null, secret = '', maxRooms = 400, now = () => Date.now(), log = () => {}, logger = null, songs = null }) {
+    Object.assign(this, { io, games, reporter, social, secret, maxRooms, now, log, songs });
+    this.lg = logger || makeLogger(() => {}, 'error'); this.slow = 0; this.actCount = 0;
     if (social) social.hub = this;
     this.rooms = new Map(); this.byUid = new Map(); this.socks = new Map();
     this.grace = new Map(); this.queues = new Map(); this.quickTimers = new Map();
@@ -47,18 +53,20 @@ class Hub {
     const old = this.socks.get(u.uid);
     this.socks.set(u.uid, sock);
     if (old && old !== sock) { old.emit('hub:kicked'); old.disconnect(true); }
-    sock.data.bucket = { t: 30, at: this.now() }; sock.data.vrooms = new Map();
+    sock.data.bucket = { t: 30, at: this.now() }; sock.data.vrooms = new Map(); sock.data.vstaff = new Set();
     const room = this.roomOf(u.uid);
     this.connTotal++;
+    this.lg.info(`connect uid=${short(u.uid)} online=${this.socks.size} resumed=${room ? room.code : '-'}`);
     sock.emit('hub:ready', { serverNow: this.now(), games: Object.keys(this.games), resumed: room ? room.code : null, version: VERSION, features: FEATURES });
     if (room) this.rebind(room, sock);
 
     const known = new Set();
     const on = (ev, fn) => known.add(ev) && sock.on(ev, (payload, ack) => {
       if (typeof ack !== 'function') ack = () => {};
-      if (!this.allow(sock)) return ack({ ok: false, error: 'rate_limited' });
-      const fail = (e) => { this.log('handler_error ' + ev + ' ' + (e && e.stack)); ack({ ok: false, error: 'server_error' }); };
-      try { Promise.resolve(fn(payload && typeof payload === 'object' ? payload : {})).then((res) => { this.noteReject(ev, payload, res); ack(res); }, fail); } catch (e) { fail(e); }
+      const t0 = Date.now();
+      if (!this.allow(sock)) { this.lg.limited('warn', 'rate_limited', `rate_limited ev=${ev} uid=${short(u.uid)}`); return ack({ ok: false, error: 'rate_limited' }); }
+      const fail = (e) => { this.lg.error('handler_error ev=' + ev + ' uid=' + short(u.uid) + ' ' + (e && e.stack)); ack({ ok: false, error: 'server_error' }); };
+      try { Promise.resolve(fn(payload && typeof payload === 'object' ? payload : {})).then((res) => { this.noteReject(ev, payload, res); this.noteCall(sock, ev, payload, res, Date.now() - t0); ack(res); }, fail); } catch (e) { fail(e); }
     });
     on('hub:hello', () => ({ ok: true, version: VERSION, features: FEATURES, games: Object.keys(this.games), serverNow: this.now(), resumed: (this.roomOf(u.uid) || {}).code || null }));
     on('room:create', (p) => this.create(sock, p));
@@ -69,6 +77,11 @@ class Hub {
     on('room:emote', (p) => this.emote(sock, p));
     on('vroom:watch', (p) => this.watch(sock, p));
     on('vroom:unwatch', (p) => this.unwatch(sock, p));
+    if (this.songs) {
+      on('song:control', (p) => this.songs.control(sock, p));
+      on('song:ended', (p) => this.songs.reportEnded(sock, p));
+      on('song:sync', (p) => this.songs.sync(sock, p));
+    }
     on('room:spectate', (p) => this.spectate(sock, p));
     on('room:unspectate', () => this.unspectate(sock));
     on('room:close', () => this.close(sock));
@@ -83,7 +96,21 @@ class Hub {
       const ack = args[args.length - 1];
       if (typeof ack === 'function') ack({ ok: false, error: 'unsupported' });
     });
-    sock.on('disconnect', () => this.onDisconnect(sock));
+    sock.on('disconnect', (reason) => { this.lg.info(`disconnect uid=${short(u.uid)} reason=${reason}`); this.onDisconnect(sock); });
+  }
+  // One readable console line for rejected, slow and room calls (shown in the Altare Logs panel).
+  noteCall(sock, ev, payload, res, ms) {
+    const uid = short(sock.data.user.uid);
+    if (ms > SLOW_MS) { this.slow++; this.lg.limited('warn', 'slow', `slow_call ev=${ev} ms=${ms} uid=${uid}`); }
+    if (ev === 'game:act') this.actCount++;
+    if (res && res.ok === false) {
+      const extra = ev === 'game:act' ? ` action=${describeAction(payload && payload.action !== undefined ? payload.action : payload)}` : '';
+      this.lg.limited('warn', 'reject:' + res.error, `reject ev=${ev} error=${res.error} uid=${uid}${extra}`, 10);
+    } else if (ev === 'game:act') {
+      this.lg.debug(`act uid=${uid} ok action=${describeAction(payload && payload.action)} ms=${ms}`);
+    } else if (['room:create', 'room:join', 'room:start', 'room:leave', 'room:close', 'quick:join'].includes(ev)) {
+      this.lg.info(`${ev} uid=${uid} ok${res && res.code ? ' room=' + res.code : ''}`);
+    }
   }
   // Keeps the last rejected calls (event, error, SHAPE of the payload) so /stats shows what a client really sent.
   // Only short enum-like fields are shown as values; free text is reduced to its length.
@@ -91,7 +118,7 @@ class Hub {
     if (!res || res.ok !== false || ['rate_limited', 'not_found', 'not_your_turn', 'room_not_found'].includes(res.error)) return;
     const shape = {};
     if (payload && typeof payload === 'object') for (const [k, v] of Object.entries(payload).slice(0, 8)) {
-      shape[k] = ['type', 'mime', 'game', 'kind', 'e', 'max', 'link'].includes(k) && typeof v === 'string' ? v.slice(0, 30) : Array.isArray(v) ? `array(${v.length})` : typeof v === 'string' ? `string(${v.length})` : typeof v;
+      shape[k] = k === 'action' && v && typeof v === 'object' && !Array.isArray(v) ? `object${describeAction(v)}` : ['type', 'mime', 'game', 'kind', 'e', 'max', 'link'].includes(k) && typeof v === 'string' ? v.slice(0, 30) : Array.isArray(v) ? `array(${v.length})` : typeof v === 'string' ? `string(${v.length})` : typeof v;
     }
     this.rejects.push({ at: new Date(this.now()).toISOString(), ev, error: res.error, payload: shape });
     if (this.rejects.length > 15) this.rejects.shift();
@@ -103,6 +130,7 @@ class Hub {
   }
   onDisconnect(sock) {
     const u = sock.data.user;
+    if (this.songs) for (const room of sock.data.vrooms.keys()) this.songs.leave(sock, room);
     if (this.socks.get(u.uid) !== sock) return; // replaced by a newer login
     this.socks.delete(u.uid);
     this.dropFromQueues(u.uid);
@@ -233,7 +261,9 @@ class Hub {
     if (!r || r.status !== 'playing') return { ok: false, error: 'not_playing' };
     const pl = r.players.find((x) => x.uid === u.uid);
     if (!pl || pl.left) return { ok: false, error: 'not_in_game' };
-    const res = this.games[r.game].act(r.state, pl.seat, p.action);
+    const action = normalizeAction(p.action !== undefined ? p.action : p, r.game);
+    const res = this.games[r.game].act(r.state, pl.seat, action);
+    if (res.error === 'bad_action') return { ok: false, error: 'bad_action', hint: HINTS[r.game] || '', got: describeAction(p.action) };
     if (res.error) return { ok: false, error: res.error };
     pl.timeouts = 0; this.afterAction(r); return { ok: true };
   }
@@ -322,12 +352,15 @@ class Hub {
     if (!room || c.sub !== sock.data.user.uid) return { ok: false, error: 'bad_pass' };
     if (!sock.data.vrooms.has(room) && sock.data.vrooms.size >= 3) return { ok: false, error: 'too_many' };
     sock.data.vrooms.set(room, c.role || 'listener'); sock.join('v:' + room);
+    if (c.staff === true) sock.data.vstaff.add(room); else sock.data.vstaff.delete(room);
+    if (this.songs) this.songs.join(sock, room, c.role || 'listener', c.staff === true);
     const r = this.linkRoom(room);
     return { ok: true, game: r ? this.linkInfo(r) : null };
   }
   unwatch(sock, { room }) {
     const link = String(room || ''), uid = sock.data.user.uid;
-    sock.leave('v:' + link); sock.data.vrooms.delete(link);
+    sock.leave('v:' + link); sock.data.vrooms.delete(link); sock.data.vstaff.delete(link);
+    if (this.songs) this.songs.leave(sock, link);
     const r = this.linkRoom(link);
     if (r) {
       if (this.spec.get(uid) === r.code) this.unspectate(sock);
@@ -409,7 +442,7 @@ class Hub {
       if ((!online && r.status !== 'playing' && idle > 60000) || (r.status === 'ended' && idle > 600000) || (r.status === 'lobby' && idle > 1800000)) this.deleteRoom(r.code);
     }
   }
-  stats() { return { version: VERSION, features: FEATURES, connections_total: this.connTotal, auth_fail: this.authFail, recent_rejects: this.rejects, unsupported_events: this.unsupported, spectators: this.spec.size, rooms: this.rooms.size, playing: [...this.rooms.values()].filter((r) => r.status === 'playing').length, online: this.socks.size, queued: [...this.queues.values()].reduce((a, q) => a + q.length, 0) }; }
+  stats() { return { version: VERSION, build: BUILD, log_level: this.lg.level, features: FEATURES, connections_total: this.connTotal, auth_fail: this.authFail, recent_rejects: this.rejects, unsupported_events: this.unsupported, slow_calls: this.slow, acts: this.actCount, song_rooms: this.songs ? this.songs.count() : 0, spectators: this.spec.size, rooms: this.rooms.size, playing: [...this.rooms.values()].filter((r) => r.status === 'playing').length, online: this.socks.size, queued: [...this.queues.values()].reduce((a, q) => a + q.length, 0) }; }
   toJSON() {
     return [...this.rooms.values()].map((r) => ({ code: r.code, game: r.game, hostUid: r.hostUid, max: r.max, status: r.status, round: r.round, matchId: r.matchId, startedAt: r.startedAt, quick: r.quick, link: r.link || null, state: r.state,
       players: r.players.map((p) => ({ ...p, sid: null, blk: [...(p.blk || [])] })) }));

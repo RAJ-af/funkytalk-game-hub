@@ -35,14 +35,19 @@ Deno.serve(async (req) => {
 
   const base = Deno.env.get('SUPABASE_URL')!, key = Deno.env.get('SUPABASE_SERVICE_ROLE_KEY')!;
   const h = { apikey: key, authorization: `Bearer ${key}` };
-  const [pr, rr] = await Promise.all([
+  // staff = moderator / admin / superadmin (they may control room music); a failed lookup just means "not staff"
+  const staffReq = fetch(`${base}/rest/v1/user_roles?user_id=eq.${uid}&role=in.(moderator,admin,superadmin)&select=role&limit=1`, { headers: h })
+    .then((r) => (r.ok ? r.json() : [])).catch(() => []);
+  const [pr, rr, st] = await Promise.all([
     fetch(`${base}/rest/v1/room_participants?room_id=eq.${room}&user_id=eq.${uid}&left_at=is.null&select=role&limit=1`, { headers: h }),
     fetch(`${base}/rest/v1/voice_rooms?id=eq.${room}&ended_at=is.null&select=host_id&limit=1`, { headers: h }),
+    staffReq,
   ]);
+  const staff = Array.isArray(st) && st.length > 0;
   const part = (await pr.json())?.[0], vr = (await rr.json())?.[0];
   if (!vr) return json({ error: 'room_ended' }, 403);
   if (!part) return json({ error: 'not_in_room' }, 403);
   const role = vr.host_id === uid ? 'host' : (part.role === 'speaker' || part.role === 'host' ? part.role : 'listener');
   const ttl = 7200, now = Math.floor(Date.now() / 1000);
-  return json({ pass: await sign({ sub: uid, room, role, iat: now, exp: now + ttl }, secret), role, expires_in: ttl });
+  return json({ pass: await sign({ sub: uid, room, role, ...(staff ? { staff: true } : {}), iat: now, exp: now + ttl }, secret), role, staff, expires_in: ttl });
 });

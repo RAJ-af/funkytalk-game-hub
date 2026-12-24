@@ -15,3 +15,8 @@ Then try again. If something is still rejected, open `/stats` and read `recent_r
 - `http://sg-sgp02.altare.global:25783/selftest/media`  -> writes, reads and deletes a tiny test file in your bucket and tells you in plain words what is wrong (wrong keys, token without write permission, bucket not public, wrong endpoint). Open it once after every change of S3_* settings.
 - `http://sg-sgp02.altare.global:25783/`  -> same as /stats. New fields: `put_reports` (what the phone reports when its direct upload to the bucket fails) and `recent_rejects`.
 Why the hub log is silent: the phone uploads photos straight to Cloudflare. The hub only signs the URL, so it never sees that upload. That is exactly what `put_reports` is for.
+
+## Build 4.3 (2026-12-21)
+After pushing, use the new commit SHA as the image tag in Altare and open /stats: "build": "4.3" means the new hub runs. Logs appear in the Altare Logs panel (see docs/HUB_LOGS.md); set env LOG_LEVEL=debug while testing.
+
+Room songs (build 4.4): set env SONG_URL_PREFIX in Altare, see docs/ROOM_SONGS.md.
